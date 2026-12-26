@@ -12,9 +12,11 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING, Any, Callable, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
@@ -117,16 +119,53 @@ class FileCheckpointStore:
         """Write checkpoint to ``{directory}/{key}.json``."""
         safe_key = Path(key).name  # strip any directory separators to prevent traversal
         path = self._dir / f"{safe_key}.json"
-        path.write_text(json.dumps(checkpoint.to_dict(), indent=2))
+        # Stage on the same filesystem. A reader sees the previous complete
+        # checkpoint until the replacement succeeds, even during an overwrite.
+        temporary: Path | None = None
+        try:
+            with NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=self._dir, suffix=".tmp", delete=False
+            ) as stream:
+                temporary = Path(stream.name)
+                json.dump(checkpoint.to_dict(), stream, indent=2)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, path)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
         logger.debug("checkpoint saved: %s", path)
 
     def load(self, key: str) -> Checkpoint | None:
         """Read checkpoint from ``{directory}/{key}.json``; None if missing."""
         safe_key = Path(key).name  # strip any directory separators to prevent traversal
         path = self._dir / f"{safe_key}.json"
-        if not path.exists():
+        try:
+            return self._read(path)
+        except FileNotFoundError:
             return None
-        data = json.loads(path.read_text())
+
+    @staticmethod
+    def _read(path: Path) -> Checkpoint:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("Expected a checkpoint object")
+        step = data.get("step_number")
+        if not isinstance(step, int) or isinstance(step, bool) or step < 0:
+            raise ValueError("Expected a non-negative integer checkpoint step")
+        for key in ("session_log_data", "config_snapshot", "tool_results_store", "metadata"):
+            if not isinstance(data.get(key, {}), dict):
+                raise ValueError(f"Expected an object for {key}")
+        if data.get("conversation_data") is not None and not isinstance(
+            data["conversation_data"], dict
+        ):
+            raise ValueError("Expected a conversation object")
+        entries = data.get("session_log_data", {}).get("entries", [])
+        if not isinstance(entries, list) or any(
+            not isinstance(item, dict) or "step" not in item or "tool" not in item
+            for item in entries
+        ):
+            raise ValueError("Invalid checkpoint session log")
         return Checkpoint.from_dict(data)
 
     def load_latest(self) -> Checkpoint | None:
@@ -139,12 +178,11 @@ class FileCheckpointStore:
         best: Checkpoint | None = None
         for path in sorted(self._dir.glob("*.json")):
             try:
-                data = json.loads(path.read_text())
-                cp = Checkpoint.from_dict(data)
+                cp = self._read(path)
                 if best is None or cp.step_number > best.step_number:
                     best = cp
-            except Exception:  # noqa: BLE001
-                logger.warning("Skipping corrupt checkpoint: %s", path)
+            except (OSError, ValueError, RecursionError):
+                logger.warning("Skipping unreadable checkpoint: %s", path)
         return best
 
 
